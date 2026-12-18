@@ -1,0 +1,487 @@
+name: Build Strata Terminal Windows Radeon 780M
+
+on:
+  workflow_dispatch:
+    inputs:
+      rocm_version:
+        description: "AMD ROCm TheRock version"
+        required: true
+        default: "10.2.0a20260930"
+        type: string
+
+      build_vision:
+        description: "Build CPU and HIP vision engines"
+        required: true
+        default: false
+        type: boolean
+
+      parallel_jobs:
+        description: "CMake parallel build jobs"
+        required: true
+        default: "2"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 HIP gfx1103
+
+    runs-on: windows-2022
+
+    timeout-minutes: 240
+
+    env:
+      STRATA_HIP_ARCHS: gfx1103
+      STRATA_VISION_HIP_ARCHS: gfx1103
+
+      STRATA_ROCM_VERSION: ${{ inputs.rocm_version }}
+
+      STRATA_ROCM_INDEX: https://nightly.repo.amd.com/rocm/whl-next/
+
+      STRATA_NO_SPLIT: "1"
+
+      STRATA_NO_VISION: ${{ inputs.build_vision && '0' || '1' }}
+
+      STRATA_EXPERIMENTAL_GFX1103: "1"
+
+      CMAKE_BUILD_PARALLEL_LEVEL: ${{ inputs.parallel_jobs }}
+
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+
+      PIP_NO_CACHE_DIR: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+    steps:
+
+      # ==========================================
+      # 1. Checkout
+      # ==========================================
+
+      - name: Checkout Strata source
+
+        uses: actions/checkout@v4
+
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # ==========================================
+      # 2. Setup Python
+      # ==========================================
+
+      - name: Setup Python 3.12
+
+        uses: actions/setup-python@v5
+
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      # ==========================================
+      # 3. Check build environment
+      # ==========================================
+
+      - name: Check build environment
+
+        shell: pwsh
+
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "===== Git commit ====="
+          git rev-parse HEAD
+
+          Write-Host "===== Python ====="
+          python --version
+
+          Write-Host "===== CMake ====="
+          cmake --version
+
+          Write-Host "===== Ninja ====="
+
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+              python -m pip install ninja
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+          ninja --version
+
+          Write-Host "===== Disk space ====="
+          Get-PSDrive -PSProvider FileSystem
+
+          Write-Host "===== GPU target ====="
+          Write-Host $env:STRATA_HIP_ARCHS
+
+          Write-Host "===== ROCm ====="
+          Write-Host $env:STRATA_ROCM_VERSION
+
+          $files = @(
+              "engine/CMakeLists.txt",
+              "terminal/tools/hip/build_windows.bat",
+              "terminal/tools/hip/package_windows.py",
+              "tools/packaging/package_terminal.py"
+          )
+
+          foreach ($file in $files) {
+              if (-not (Test-Path $file)) {
+                  throw "Required file not found: $file"
+              }
+          }
+
+      # ==========================================
+      # 4. Prepare ROCm Python environment
+      # ==========================================
+
+      - name: Prepare ROCm environment
+
+        shell: pwsh
+
+        run: |
+          python -m venv .rocm-win
+
+          if ($LASTEXITCODE) {
+              exit $LASTEXITCODE
+          }
+
+          & .\.rocm-win\Scripts\python.exe --version
+
+      # ==========================================
+      # 5. Compile gfx1103 HIP engine
+      # ==========================================
+
+      - name: Build HIP engine for Radeon 780M
+
+        shell: cmd
+
+        run: |
+          echo ========================================
+          echo Building Strata HIP Engine
+          echo GPU Architecture: %STRATA_HIP_ARCHS%
+          echo ROCm: %STRATA_ROCM_VERSION%
+          echo ========================================
+
+          call terminal\tools\hip\build_windows.bat
+
+          if errorlevel 1 exit /b 1
+
+      # ==========================================
+      # 6. Verify compiled engine
+      # ==========================================
+
+      - name: Verify gfx1103 engine
+
+        shell: pwsh
+
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $engine = "dist/strata-windows-x64-hip"
+
+          $required = @(
+              "$engine/strata.exe",
+              "$engine/strata-device.exe",
+              "$engine/BUILD.json",
+              "$engine/amdhip64_7.dll",
+              "$engine/amd_comgr.dll",
+              "$engine/rocm/bin",
+              "$engine/rocm/.kpack/blas_lib_gfx1103.kpack"
+          )
+
+          foreach ($file in $required) {
+              if (-not (Test-Path $file)) {
+                  throw "Missing engine file: $file"
+              }
+              Write-Host "OK: $file"
+          }
+
+          $meta = Get-Content `
+              "$engine/BUILD.json" `
+              -Raw | ConvertFrom-Json
+
+          $meta | ConvertTo-Json -Depth 10
+
+          if ($meta.backend -ne "hip") {
+              throw "Not a HIP engine"
+          }
+
+          if ($meta.archs -notcontains "gfx1103") {
+              throw "gfx1103 is missing"
+          }
+
+          Write-Host "Radeon 780M engine package verified."
+
+          Get-PSDrive -PSProvider FileSystem
+
+      # ==========================================
+      # 7. Save standalone engine
+      # ==========================================
+
+      - name: Upload standalone HIP engine
+
+        uses: actions/upload-artifact@v4
+
+        with:
+          name: Strata-Engine-Windows-gfx1103
+          path: dist/strata-windows-x64-hip.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      # ==========================================
+      # 8. Clean build environment
+      # ==========================================
+
+      - name: Free disk space
+
+        shell: pwsh
+
+        run: |
+          $folders = @(
+              ".rocm-win",
+              "build-hip-win",
+              "build-vision-cpu-win",
+              "build-vision-hip-win"
+          )
+
+          foreach ($folder in $folders) {
+              if (Test-Path $folder) {
+                  Remove-Item $folder -Recurse -Force
+              }
+          }
+
+          Get-PSDrive -PSProvider FileSystem
+
+      # ==========================================
+      # 9. Build standalone Terminal
+      # ==========================================
+
+      - name: Package Strata Terminal
+
+        shell: pwsh
+
+        run: |
+          python tools/packaging/package_terminal.py `
+              --target windows-x86_64 `
+              --out dist/terminal
+
+          if ($LASTEXITCODE) {
+              exit $LASTEXITCODE
+          }
+
+          Get-ChildItem dist/terminal
+
+      # ==========================================
+      # 10. Merge Terminal and HIP engine
+      # ==========================================
+
+      - name: Assemble Radeon 780M portable package
+
+        shell: pwsh
+
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $archive = Get-ChildItem `
+              "dist/terminal/*.zip" |
+              Select-Object -First 1
+
+          if (-not $archive) {
+              throw "Terminal archive not found"
+          }
+
+          Expand-Archive `
+              -LiteralPath $archive.FullName `
+              -DestinationPath "terminal-unpacked" `
+              -Force
+
+          $root = Get-ChildItem `
+              "terminal-unpacked" `
+              -Directory |
+              Select-Object -First 1
+
+          if (-not $root) {
+              throw "Terminal directory not found"
+          }
+
+          Move-Item `
+              -LiteralPath $root.FullName `
+              -Destination "portable"
+
+          Move-Item `
+              -LiteralPath "dist/strata-windows-x64-hip" `
+              -Destination "portable/engine"
+
+          git rev-parse HEAD |
+              Set-Content "portable/BUILD-COMMIT.txt" `
+              -Encoding ascii
+
+          if (Test-Path "LICENSE") {
+              Copy-Item "LICENSE" "portable/LICENSE"
+          }
+
+          $launcher = @'
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+
+          set "PYTHONUTF8=1"
+          set "STRATA_ENGINE=%~dp0engine\strata.exe"
+          set "STRATA_EXPERIMENTAL_GFX1103=1"
+
+          set "PATH=%~dp0engine\rocm\bin;%~dp0engine;%PATH%"
+
+          if "%~1"=="" (
+              call "%~dp0bin\strata.cmd" launch
+          ) else (
+              call "%~dp0bin\strata.cmd" %*
+          )
+          exit /b %errorlevel%
+          '@
+
+          Set-Content `
+              -Path "portable/Strata-780M.cmd" `
+              -Value $launcher `
+              -Encoding ascii
+
+          $check = @'
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+
+          set "PATH=%~dp0engine\rocm\bin;%~dp0engine;%PATH%"
+          set "STRATA_EXPERIMENTAL_GFX1103=1"
+
+          echo ==================================
+          echo Strata Radeon 780M Diagnostics
+          echo ==================================
+
+          echo.
+          echo Engine build information:
+          type "%~dp0engine\BUILD.json"
+
+          echo.
+          echo Detecting HIP devices...
+          "%~dp0engine\strata-device.exe" --list-devices
+
+          if errorlevel 1 goto failed
+
+          echo.
+          echo Running HIP self-test...
+          "%~dp0engine\strata-device.exe" --selftest
+
+          if errorlevel 1 goto failed
+
+          echo.
+          echo HIP diagnostic commands completed.
+          pause
+          exit /b 0
+
+          :failed
+          echo.
+          echo HIP diagnostic failed.
+          pause
+          exit /b 1
+          '@
+
+          Set-Content `
+              -Path "portable/Check-GPU.cmd" `
+              -Value $check `
+              -Encoding ascii
+
+          Get-ChildItem portable
+
+      # ==========================================
+      # 11. Test CLI without GPU
+      # ==========================================
+
+      - name: Test Terminal CLI
+
+        shell: cmd
+
+        run: |
+          call portable\Strata-780M.cmd --version
+
+          if errorlevel 1 exit /b 1
+
+          call portable\Strata-780M.cmd --help
+
+          if errorlevel 1 exit /b 1
+
+      # ==========================================
+      # 12. Final package validation
+      # ==========================================
+
+      - name: Validate portable package
+
+        shell: pwsh
+
+        run: |
+          $files = @(
+              "portable/Strata-780M.cmd",
+              "portable/Check-GPU.cmd",
+              "portable/python/python.exe",
+              "portable/bin/strata.cmd",
+              "portable/engine/strata.exe",
+              "portable/engine/strata-device.exe",
+              "portable/engine/BUILD.json",
+              "portable/engine/rocm/.kpack/blas_lib_gfx1103.kpack"
+          )
+
+          foreach ($file in $files) {
+              if (-not (Test-Path $file)) {
+                  throw "Missing: $file"
+              }
+              Write-Host "OK: $file"
+          }
+
+          $size = (
+              Get-ChildItem portable -Recurse -File -Force |
+              Measure-Object Length -Sum
+          ).Sum
+
+          Write-Host "Portable size:"
+          Write-Host "$([math]::Round($size / 1MB, 2)) MB"
+
+      # ==========================================
+      # 13. Upload complete portable package
+      # ==========================================
+
+      - name: Upload Strata Terminal Radeon 780M
+
+        uses: actions/upload-artifact@v4
+
+        with:
+          name: Strata-Terminal-Windows-x64-Radeon780M
+          path: portable/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
+
+      # ==========================================
+      # 14. Upload logs when failed
+      # ==========================================
+
+      - name: Upload build diagnostics
+
+        if: failure()
+
+        uses: actions/upload-artifact@v4
+
+        with:
+          name: Strata-780M-Build-Logs
+          path: |
+            build-hip-win/CMakeCache.txt
+            build-hip-win/CMakeFiles/CMakeConfigureLog.yaml
+            build-hip-win/CMakeFiles/CMakeError.log
+            build-hip-win/build.ninja
+          if-no-files-found: ignore
+          retention-days: 7
